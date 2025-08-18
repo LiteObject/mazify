@@ -155,6 +155,114 @@ class ImageMazeGenerator:
 
         return maze
 
+    def solve_maze(self, maze):
+        """Solve the maze using BFS and return the solution path"""
+        height, width = maze.shape
+
+        # Find entrance (leftmost opening)
+        entrance = None
+        for y in range(height):
+            if maze[y, 0] == 1:
+                entrance = (0, y)
+                break
+
+        # Find exit (rightmost opening)
+        exit_point = None
+        for y in range(height):
+            if maze[y, width-1] == 1:
+                exit_point = (width-1, y)
+                break
+
+        if not entrance or not exit_point:
+            print("Could not find entrance or exit!")
+            return []
+
+        print(f"Solving maze: entrance at {entrance}, exit at {exit_point}")
+
+        # BFS to find shortest path
+        from collections import deque
+        queue = deque([(entrance, [entrance])])
+        visited = set([entrance])
+
+        # right, down, left, up
+        directions = [(0, 1), (1, 0), (0, -1), (-1, 0)]
+
+        while queue:
+            (x, y), path = queue.popleft()
+
+            if (x, y) == exit_point:
+                print(f"Solution found! Path length: {len(path)} steps")
+                return path
+
+            for dx, dy in directions:
+                nx, ny = x + dx, y + dy
+
+                if (0 <= nx < width and 0 <= ny < height and
+                        maze[ny, nx] == 1 and (nx, ny) not in visited):
+                    visited.add((nx, ny))
+                    queue.append(((nx, ny), path + [(nx, ny)]))
+
+        print("No solution found!")
+        return []
+
+    def create_solution_image(self, original_result_array, maze, solution_path, scale):
+        """Create an image showing the solution path"""
+        # Create a copy of the maze image
+        solution_array = original_result_array.copy()
+
+        if not solution_path:
+            print("No solution path to draw")
+            return Image.fromarray(solution_array)
+
+        print(f"Drawing solution path with {len(solution_path)} points")
+
+        # Draw the solution path in bright red
+        for i, (x, y) in enumerate(solution_path):
+            # Calculate pixel positions with scaling
+            pixel_x1 = int(x * scale)
+            pixel_y1 = int(y * scale)
+            pixel_x2 = int((x + 1) * scale)
+            pixel_y2 = int((y + 1) * scale)
+
+            # Ensure we don't go out of bounds
+            pixel_x1 = max(0, min(pixel_x1, solution_array.shape[1]))
+            pixel_y1 = max(0, min(pixel_y1, solution_array.shape[0]))
+            pixel_x2 = max(0, min(pixel_x2, solution_array.shape[1]))
+            pixel_y2 = max(0, min(pixel_y2, solution_array.shape[0]))
+
+            # Draw solution path in bright red
+            for py in range(pixel_y1, pixel_y2):
+                for px in range(pixel_x1, pixel_x2):
+                    if (py < solution_array.shape[0] and px < solution_array.shape[1]):
+                        # Only draw solution path if it's safe (respects content boundaries)
+                        if self._should_draw_solution_at_pixel(px, py, solution_array):
+                            # Bright red for solution
+                            solution_array[py, px] = [255, 0, 0]
+
+        # Mark start and end points more prominently
+        if solution_path:
+            # Start point in green
+            start_x, start_y = solution_path[0]
+            self._mark_point(solution_array, start_x, start_y,
+                             scale, [0, 255, 0])  # Green
+
+            # End point in blue
+            end_x, end_y = solution_path[-1]
+            self._mark_point(solution_array, end_x, end_y,
+                             scale, [0, 0, 255])  # Blue
+
+        return Image.fromarray(solution_array)
+
+    def _mark_point(self, image_array, x, y, scale, color):
+        """Mark a specific point with a colored square"""
+        # Make the marker slightly larger than regular path
+        pixel_x1 = max(0, int(x * scale) - 2)
+        pixel_y1 = max(0, int(y * scale) - 2)
+        pixel_x2 = min(image_array.shape[1], int((x + 1) * scale) + 2)
+        pixel_y2 = min(image_array.shape[0], int((y + 1) * scale) + 2)
+
+        image_array[pixel_y1:pixel_y2, pixel_x1:pixel_x2] = color
+
     def create_maze_overlay(self, maze_x, maze_y, maze_width, maze_height):
         """Create the final image with maze only in white areas"""
         # Generate maze
@@ -209,7 +317,22 @@ class ImageMazeGenerator:
         gray = cv2.cvtColor(self.original_image, cv2.COLOR_BGR2GRAY)
 
         # Create mask for non-white areas (content)
-        _, content_mask = cv2.threshold(gray, 240, 255, cv2.THRESH_BINARY_INV)
+        # Lower threshold to catch more content (including light colors)
+        _, content_mask = cv2.threshold(gray, 250, 255, cv2.THRESH_BINARY_INV)
+
+        # Also check for colored pixels (not just grayscale)
+        # This helps detect colored logos like yours
+        b, g, r = cv2.split(self.original_image)
+        color_diff = cv2.absdiff(r, g) + cv2.absdiff(g, b) + cv2.absdiff(b, r)
+        _, color_mask = cv2.threshold(color_diff, 10, 255, cv2.THRESH_BINARY)
+
+        # Combine masks to get all content
+        content_mask = cv2.bitwise_or(content_mask, color_mask)
+
+        # Apply morphological operations to clean up the mask
+        kernel = np.ones((3, 3), np.uint8)
+        content_mask = cv2.morphologyEx(content_mask, cv2.MORPH_CLOSE, kernel)
+        content_mask = cv2.morphologyEx(content_mask, cv2.MORPH_OPEN, kernel)
 
         # Find contours of content (non-white areas)
         contours, _ = cv2.findContours(
@@ -232,10 +355,25 @@ class ImageMazeGenerator:
         result_array = np.array(self.original_rgb)
         img_height, img_width = result_array.shape[:2]
 
-        # Create content mask to check actual shape (not just bounding box)
+        # Create improved content mask that detects colored content too
         gray = cv2.cvtColor(self.original_image, cv2.COLOR_BGR2GRAY)
-        _, self.content_mask = cv2.threshold(
-            gray, 240, 255, cv2.THRESH_BINARY_INV)
+
+        # Method 1: Detect non-white pixels
+        _, mask1 = cv2.threshold(gray, 250, 255, cv2.THRESH_BINARY_INV)
+
+        # Method 2: Detect colored pixels (helps with cyan logo)
+        b, g, r = cv2.split(self.original_image)
+        color_diff = cv2.absdiff(r, g) + cv2.absdiff(g, b) + cv2.absdiff(b, r)
+        _, mask2 = cv2.threshold(color_diff, 10, 255, cv2.THRESH_BINARY)
+
+        # Combine both masks
+        self.content_mask = cv2.bitwise_or(mask1, mask2)
+
+        # Dilate the mask slightly to create a small buffer around content
+        kernel = np.ones((5, 5), np.uint8)
+        self.content_mask = cv2.dilate(self.content_mask, kernel, iterations=1)
+
+        print("Enhanced content detection for colored logos")
 
         # Create a maze for the entire image
         full_maze = self.generate_maze(img_width, img_height)
@@ -274,32 +412,75 @@ class ImageMazeGenerator:
                                     result_array[py, px] = [
                                         0, 0, 0]  # Black wall
 
+        # Store the maze and scale for solution generation
+        self.current_maze = full_maze
+        self.current_scale = scale
+        self.current_result_array = result_array.copy()
+
         return Image.fromarray(result_array)
+
+    def generate_solution_image(self):
+        """Generate the solution image showing the path from start to end"""
+        if not hasattr(self, 'current_maze') or self.current_maze is None:
+            print("No maze available for solution generation")
+            return None
+
+        # Solve the maze
+        solution_path = self.solve_maze(self.current_maze)
+
+        if not solution_path:
+            print("Could not solve the maze")
+            return None
+
+        # Create solution image
+        solution_image = self.create_solution_image(
+            self.current_result_array,
+            self.current_maze,
+            solution_path,
+            self.current_scale
+        )
+
+        return solution_image
 
     def _should_draw_maze_wall(self, px, py, result_array):
         """Check if a maze wall should be drawn at this pixel location"""
+        # First check if we're within image bounds
+        if py >= result_array.shape[0] or px >= result_array.shape[1]:
+            return False
+
         # Check if pixel is white (or close to white) in original image
         pixel_value = result_array[py, px]
         if not np.all(pixel_value > 240):  # Not a white pixel
             return False
 
         # Check if this pixel is part of content (using the content mask)
-        if (py < self.content_mask.shape[0] and px < self.content_mask.shape[1]):
+        if (hasattr(self, 'content_mask') and self.content_mask is not None and
+                py < self.content_mask.shape[0] and px < self.content_mask.shape[1]):
             if self.content_mask[py, px] > 0:  # This pixel contains content
                 return False
 
-        # Check if any nearby pixels contain content (small buffer)
-        buffer = 3  # Small buffer to avoid touching the content
-        for dy in range(-buffer, buffer + 1):
-            for dx in range(-buffer, buffer + 1):
-                check_y = py + dy
-                check_x = px + dx
-                if (0 <= check_y < self.content_mask.shape[0] and
-                        0 <= check_x < self.content_mask.shape[1]):
-                    if self.content_mask[check_y, check_x] > 0:
-                        return False
-
+        # No additional buffer check - the dilated mask already provides buffer
         return True  # Safe to draw maze wall here
+
+    def _should_draw_solution_at_pixel(self, px, py, solution_array):
+        """Check if a solution path should be drawn at this pixel location"""
+        # Check bounds
+        if py >= solution_array.shape[0] or px >= solution_array.shape[1]:
+            return False
+
+        # Check if pixel is a maze path (white or black - part of the maze area)
+        current_pixel = solution_array[py, px]
+        if not (np.all(current_pixel >= [240, 240, 240]) or np.all(current_pixel == [0, 0, 0])):
+            return False  # Not a maze area
+
+        # Check if this pixel is part of content (using the content mask)
+        if (hasattr(self, 'content_mask') and self.content_mask is not None and
+                py < self.content_mask.shape[0] and px < self.content_mask.shape[1]):
+            if self.content_mask[py, px] > 0:  # This pixel contains content
+                return False
+
+        # No additional buffer check - the dilated mask already provides buffer
+        return True  # Safe to draw solution path here
 
     def _draw_maze_in_area(self, image_array, maze, start_x, start_y, area_width, area_height):
         """Draw maze in a specific area, only in white pixels"""
@@ -444,6 +625,7 @@ def main():
     input_image_path = "input_image.png"  # Change this to your image path
     output_image_path = "maze_output.png"
     surrounding_output_path = "maze_surrounding_output.png"
+    solution_output_path = "maze_solution_output.png"
 
     # Create maze generator
     generator = ImageMazeGenerator(input_image_path, output_image_path)
@@ -460,11 +642,22 @@ def main():
         print(
             f"✓ Surrounding maze generated and saved to {surrounding_output_path}")
 
+        # Generate solution image
+        print("\nGenerating solution path...")
+        solution_result = generator.generate_solution_image()
+        if solution_result:
+            solution_result.save(solution_output_path)
+            print(
+                f"✓ Solution path generated and saved to {solution_output_path}")
+        else:
+            print("✗ Failed to generate solution path")
+
     except Exception as e:
         print(f"✗ Failed to generate surrounding maze: {e}")
 
-    print(f"\nFile generated:")
+    print(f"\nFiles generated:")
     print(f"- {surrounding_output_path} (maze in white areas around image content)")
+    print(f"- {solution_output_path} (solution showing path from start to end)")
 
 
 if __name__ == "__main__":
