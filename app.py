@@ -155,6 +155,136 @@ class ImageMazeGenerator:
 
         return maze
 
+    def generate_content_aware_maze(self, width, height):
+        """Generate maze using iterative backtracking algorithm that respects content boundaries"""
+        # Reduce maze size for wider, more visible paths
+        max_maze_size = 50  # Much smaller for wider paths (was 200)
+        if width > max_maze_size or height > max_maze_size:
+            # Scale down while maintaining aspect ratio
+            scale = min(max_maze_size / width, max_maze_size / height)
+            width = int(width * scale)
+            height = int(height * scale)
+
+            # Ensure odd dimensions
+            if width % 2 == 0:
+                width -= 1
+            if height % 2 == 0:
+                height -= 1
+
+        print(f"Generating content-aware maze of size: {width}x{height}")
+
+        # Initialize maze with walls (0 = wall, 1 = path)
+        maze = np.zeros((height, width), dtype=np.uint8)
+
+        # Scale the content mask to match maze dimensions
+        maze_content_mask = cv2.resize(self.content_mask, (width, height))
+        _, maze_content_mask = cv2.threshold(
+            maze_content_mask, 127, 255, cv2.THRESH_BINARY)
+
+        # Mark content areas as permanent walls in the maze
+        for y in range(height):
+            for x in range(width):
+                if maze_content_mask[y, x] > 0:  # Content area
+                    maze[y, x] = 0  # Force to be wall - this will never change
+
+        # Directions: up, right, down, left
+        directions = [(-2, 0), (0, 2), (2, 0), (0, -2)]
+
+        def is_valid(x, y):
+            return (0 < x < width-1 and 0 < y < height-1 and
+                    maze_content_mask[y, x] == 0)  # Not in content area
+
+        def is_path_valid(x, y):
+            """Check if we can create a path at this location"""
+            return (0 < x < width-1 and 0 < y < height-1 and
+                    maze_content_mask[y, x] == 0 and maze[y, x] == 0)
+
+        # Find a valid starting point that's not in content
+        start_x, start_y = 1, 1
+        for y in range(1, height-1, 2):
+            for x in range(1, width-1, 2):
+                if is_valid(x, y):
+                    start_x, start_y = x, y
+                    break
+            if is_valid(start_x, start_y):
+                break
+
+        # Iterative backtracking using a stack
+        stack = []
+        maze[start_y, start_x] = 1
+        stack.append((start_x, start_y))
+
+        while stack:
+            current_x, current_y = stack[-1]
+
+            # Find unvisited neighbors that are not in content areas
+            neighbors = []
+            random.shuffle(directions)
+
+            for dx, dy in directions:
+                nx, ny = current_x + dx, current_y + dy
+                if is_path_valid(nx, ny):
+                    # Also check the wall between current and next cell
+                    wall_x, wall_y = current_x + dx//2, current_y + dy//2
+                    if (0 < wall_x < width-1 and 0 < wall_y < height-1 and
+                            maze_content_mask[wall_y, wall_x] == 0):
+                        neighbors.append((nx, ny, dx, dy))
+
+            if neighbors:
+                # Choose a random unvisited neighbor
+                nx, ny, dx, dy = random.choice(neighbors)
+
+                # Carve the wall between current cell and next cell (if not content)
+                wall_x, wall_y = current_x + dx//2, current_y + dy//2
+                if maze_content_mask[wall_y, wall_x] == 0:
+                    maze[wall_y, wall_x] = 1
+                maze[ny, nx] = 1
+
+                # Add the new cell to the stack
+                stack.append((nx, ny))
+            else:
+                # No unvisited neighbors, backtrack
+                stack.pop()
+
+        # Ensure entrance on the left and exit on the right (avoiding content)
+        # Find leftmost and rightmost paths that are not blocked by content
+        left_paths = []
+        right_paths = []
+
+        for y in range(1, height-1, 2):  # Only check odd rows (where paths can be)
+            if maze[y, 1] == 1 and maze_content_mask[y, 0] == 0:
+                left_paths.append(y)
+            if maze[y, width-2] == 1 and maze_content_mask[y, width-1] == 0:
+                right_paths.append(y)
+
+        # Create entrance and exit
+        if left_paths:
+            entrance_y = random.choice(left_paths)
+            if maze_content_mask[entrance_y, 0] == 0:
+                maze[entrance_y, 0] = 1
+        else:
+            # Force create an entrance in a valid location
+            for y in range(1, height-1, 2):
+                if (maze_content_mask[y, 0] == 0 and maze_content_mask[y, 1] == 0):
+                    maze[y, 0] = 1
+                    maze[y, 1] = 1
+                    break
+
+        if right_paths:
+            exit_y = random.choice(right_paths)
+            if maze_content_mask[exit_y, width-1] == 0:
+                maze[exit_y, width-1] = 1
+        else:
+            # Force create an exit in a valid location
+            for y in range(height-2, 0, -2):
+                if (maze_content_mask[y, width-1] == 0 and maze_content_mask[y, width-2] == 0):
+                    maze[y, width-1] = 1
+                    maze[y, width-2] = 1
+                    break
+
+        print(f"Content-aware maze generated with paths avoiding image content")
+        return maze
+
     def solve_maze(self, maze):
         """Solve the maze using BFS and return the solution path"""
         height, width = maze.shape
@@ -375,11 +505,11 @@ class ImageMazeGenerator:
 
         print("Enhanced content detection for colored logos")
 
-        # Create a maze for the entire image
-        full_maze = self.generate_maze(img_width, img_height)
+        # Create a content-aware maze for the entire image
+        full_maze = self.generate_content_aware_maze(img_width, img_height)
         maze_height, maze_width = full_maze.shape
 
-        print(f"Generated full maze: {maze_width}x{maze_height}")
+        print(f"Generated content-aware maze: {maze_width}x{maze_height}")
         print(f"Using pixel-level content detection to follow curved borders")
 
         # Calculate scaling to fit maze to image
